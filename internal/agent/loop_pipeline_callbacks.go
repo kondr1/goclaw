@@ -227,12 +227,17 @@ func (l *Loop) makeInjectReminders(req *RunRequest) func(ctx context.Context, in
 }
 
 func (l *Loop) makeBuildFilteredTools(req *RunRequest) func(state *pipeline.RunState) ([]providers.ToolDefinition, error) {
-	// Per-run cache: all filtering inputs (policy, disabled tools, bootstrap,
-	// channel, orchestration mode, user MCP tools) are fixed for the lifetime
-	// of a run. Only the final iteration differs (strips all tools). Cache the
-	// result after the first call and reuse for iterations 0..maxIter-1.
+	// Per-run cache: policy, bootstrap, channel, orchestration mode and user MCP
+	// tools are fixed for the lifetime of a run, but the registry is not —
+	// mcp_tool_search and lazy activation register deferred MCP tools mid-run,
+	// and admins can enable/disable tools. The cache is keyed by the registry
+	// generation so those tools reach the next iteration. The final iteration
+	// (strips all tools) always bypasses the cache. Without a concrete registry
+	// there is no generation to compare, so nothing is cached.
+	reg := tools.ResolveConcreteRegistry(l.tools)
 	var (
 		cachedToolDefs []providers.ToolDefinition
+		cachedGen      uint64
 		cacheValid     bool
 	)
 	return func(state *pipeline.RunState) ([]providers.ToolDefinition, error) {
@@ -241,8 +246,15 @@ func (l *Loop) makeBuildFilteredTools(req *RunRequest) func(state *pipeline.RunS
 			maxIter = req.MaxIterations
 		}
 
-		// Cache hit: reuse tool defs from first call for non-final iterations.
-		if cacheValid && state.Iteration != maxIter {
+		// Read the generation before building so a change made while building
+		// invalidates the result on the next call instead of being missed.
+		var gen uint64
+		if reg != nil {
+			gen = reg.Generation()
+		}
+
+		// Cache hit: registry unchanged since the cached build, non-final iteration.
+		if cacheValid && gen == cachedGen && state.Iteration != maxIter {
 			return cachedToolDefs, nil
 		}
 
@@ -285,9 +297,10 @@ func (l *Loop) makeBuildFilteredTools(req *RunRequest) func(state *pipeline.RunS
 			}
 		}
 
-		// Cache store after first successful non-final call.
-		if !cacheValid && state.Iteration != maxIter {
+		// Cache store after a successful non-final call.
+		if reg != nil && state.Iteration != maxIter {
 			cachedToolDefs = toolDefs
+			cachedGen = gen
 			cacheValid = true
 		}
 
