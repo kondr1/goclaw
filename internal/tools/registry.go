@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nextlevelbuilder/goclaw/internal/providers"
@@ -32,6 +33,18 @@ type Registry struct {
 	// deferredActivator is called when a tool is not in the registry but may be
 	// a deferred MCP tool. Returns true if the tool was successfully activated.
 	deferredActivator func(name string) bool
+
+	// generation is bumped on every change that can alter the policy-filtered
+	// tool list (tools, aliases, disabled set, tool groups). Callers that cache
+	// filtered tool definitions compare it to detect staleness.
+	generation atomic.Uint64
+}
+
+// Generation returns a counter that changes whenever a tool, alias, disabled
+// flag or tool group changes. Equal values mean the registry contents that
+// affect tool filtering are unchanged.
+func (r *Registry) Generation() uint64 {
+	return r.generation.Load()
 }
 
 func NewRegistry() *Registry {
@@ -85,6 +98,7 @@ func (r *Registry) Register(tool Tool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.tools[tool.Name()] = tool
+	r.generation.Add(1)
 }
 
 // RegisterWithMetadata adds a tool with explicit capability metadata.
@@ -95,6 +109,7 @@ func (r *Registry) RegisterWithMetadata(tool Tool, meta ToolMetadata) {
 	r.tools[name] = tool
 	meta.Name = name
 	r.metadata[name] = meta
+	r.generation.Add(1)
 }
 
 // GetMetadata returns capability metadata for a tool.
@@ -118,6 +133,7 @@ func (r *Registry) RegisterAlias(alias, canonical string) {
 		return
 	}
 	r.aliases[alias] = canonical
+	r.generation.Add(1)
 }
 
 // Aliases returns a copy of the alias map.
@@ -160,6 +176,7 @@ func (r *Registry) Unregister(name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.tools, name)
+	r.generation.Add(1)
 }
 
 // Execute runs a tool by name with the given arguments.
@@ -327,6 +344,7 @@ func (r *Registry) Disable(name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.disabled[name] = true
+	r.generation.Add(1)
 }
 
 // Enable re-enables a previously disabled tool.
@@ -334,6 +352,7 @@ func (r *Registry) Enable(name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.disabled, name)
+	r.generation.Add(1)
 }
 
 // Count returns the number of registered tools.
@@ -378,6 +397,7 @@ func (r *Registry) RegisterToolGroup(name string, members []string) {
 	r.toolGroupsMu.Lock()
 	r.toolGroups[name] = members
 	r.toolGroupsMu.Unlock()
+	r.generation.Add(1)
 }
 
 // MergeToolGroup adds members to an existing tool group without removing existing entries.
@@ -390,13 +410,18 @@ func (r *Registry) MergeToolGroup(name string, members []string) {
 	for _, m := range existing {
 		seen[m] = true
 	}
+	added := false
 	for _, m := range members {
 		if !seen[m] {
 			existing = append(existing, m)
 			seen[m] = true
+			added = true
 		}
 	}
 	r.toolGroups[name] = existing
+	if added {
+		r.generation.Add(1)
+	}
 }
 
 // UnregisterToolGroup removes a dynamic tool group.
@@ -404,6 +429,7 @@ func (r *Registry) UnregisterToolGroup(name string) {
 	r.toolGroupsMu.Lock()
 	delete(r.toolGroups, name)
 	r.toolGroupsMu.Unlock()
+	r.generation.Add(1)
 }
 
 // GetToolGroup returns the members of a tool group (thread-safe).

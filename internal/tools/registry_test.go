@@ -413,3 +413,65 @@ func TestRegistry_TryActivateDeferred_NilActivatorAfterSet(t *testing.T) {
 		t.Error("expected false after setting nil activator")
 	}
 }
+
+func TestRegistry_GenerationChangesOnMutation(t *testing.T) {
+	reg := NewRegistry()
+	reg.Register(&mockTool{name: "a"})
+
+	mutations := []struct {
+		name string
+		fn   func()
+	}{
+		{"Register", func() { reg.Register(&mockTool{name: "b"}) }},
+		{"RegisterWithMetadata", func() { reg.RegisterWithMetadata(&mockTool{name: "c"}, ToolMetadata{}) }},
+		{"RegisterAlias", func() { reg.RegisterAlias("a_alias", "a") }},
+		{"Unregister", func() { reg.Unregister("c") }},
+		{"Disable", func() { reg.Disable("a") }},
+		{"Enable", func() { reg.Enable("a") }},
+		{"RegisterToolGroup", func() { reg.RegisterToolGroup("mcp", []string{"a"}) }},
+		{"MergeToolGroup", func() { reg.MergeToolGroup("mcp", []string{"b"}) }},
+		{"UnregisterToolGroup", func() { reg.UnregisterToolGroup("mcp") }},
+	}
+	for _, m := range mutations {
+		before := reg.Generation()
+		m.fn()
+		if reg.Generation() == before {
+			t.Errorf("%s did not change the generation", m.name)
+		}
+	}
+}
+
+func TestRegistry_GenerationStableOnReadsAndNoopMerge(t *testing.T) {
+	reg := NewRegistry()
+	reg.Register(&mockTool{name: "a"})
+	reg.RegisterToolGroup("mcp", []string{"a"})
+	before := reg.Generation()
+
+	reg.Get("a")
+	reg.List()
+	reg.ProviderDefs()
+	reg.GetToolGroup("mcp")
+	reg.MergeToolGroup("mcp", []string{"a"}) // already a member
+
+	if reg.Generation() != before {
+		t.Error("generation changed without a registry change")
+	}
+}
+
+func TestRegistry_GenerationConcurrent(t *testing.T) {
+	reg := NewRegistry()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 1000 {
+			reg.Register(&mockTool{name: "x"})
+		}
+	}()
+	for range 1000 {
+		_ = reg.Generation()
+	}
+	<-done
+	if reg.Generation() < 1000 {
+		t.Errorf("generation = %d after 1000 registrations, want >= 1000", reg.Generation())
+	}
+}
